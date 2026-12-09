@@ -1,0 +1,470 @@
+// NeuralMaterialTraining.compute
+// GPU Neural Material Trainer (Latent Texture + 3-Layer MLP Decoder with Rusinkiewicz Parameterization)
+// Ported from SIGGRAPH 2026 Neural Shading Course (neural/step_03_rusinkiewicz_parameterization + mipmap/brdf.slang).
+
+#pragma kernel TrainBatch
+#pragma kernel OptimizeWeights
+#pragma kernel OptimizeLatents
+#pragma kernel ClearLossStats
+#pragma kernel PackLatentTextures
+
+static const uint kNumLatents = 8;
+static const uint kInputDim = 14;   // 8 latents + 3 wh + 3 wd
+static const uint kHiddenDim = 32;
+static const uint kOutputDim = 3;
+
+static const uint kW0Offset = 0;                 // 32 * 14 = 448
+static const uint kB0Offset = 448;               // 32
+static const uint kW1Offset = 480;               // 32 * 32 = 1024
+static const uint kB1Offset = 1504;              // 32
+static const uint kW2Offset = 1536;              // 3 * 32 = 96
+static const uint kB2Offset = 1632;              // 3
+static const uint kTotalWeights = 1635;
+
+static const float kPi = 3.14159265358979323846;
+static const float kMinCos = 0.02;
+static const float kLeakySlope = 0.01;
+static const float kPowerLogP = 3.0;
+
+// Baked PBR source textures from Unity Material
+Texture2D<float4> _SourceAlbedoMetallic;   // rgb = linear albedo, a = metallic
+Texture2D<float4> _SourceNormalRoughness;  // rgb = tangent-space normal (0..1 -> -1..1), a = roughness
+SamplerState sampler_LinearRepeat;
+
+// Learnable parameters
+RWStructuredBuffer<float> _LatentValues;    // [H * W * 8]
+RWStructuredBuffer<int> _LatentGradsFixed;  // Fixed-point atomic gradient accumulator
+
+RWStructuredBuffer<float> _Weights;         // [1635]
+RWStructuredBuffer<int> _WeightGradsFixed;  // Fixed-point atomic gradient accumulator
+
+// Adam optimizer states
+RWStructuredBuffer<float> _LatentM;
+RWStructuredBuffer<float> _LatentV;
+RWStructuredBuffer<float> _WeightM;
+RWStructuredBuffer<float> _WeightV;
+
+// Loss readback: [0] = sum(loss * 65536), [1] = validCount
+RWStructuredBuffer<uint> _LossStats;
+
+// Packed output textures (2 x RGBAHalf)
+RWTexture2D<float4> _OutLatentTex0;
+RWTexture2D<float4> _OutLatentTex1;
+
+uint _LatentWidth;
+uint _LatentHeight;
+uint _BatchWidth;
+uint _BatchHeight;
+uint _Seed;
+uint _Iteration;
+float _LearningRate;
+float _GradScale;
+
+// ---------------- RNG (PCG32) ----------------
+
+uint pcg_hash(inout uint state)
+{
+    state = state * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float next_float(inout uint state)
+{
+    return (float)pcg_hash(state) * (1.0 / 4294967296.0);
+}
+
+// ---------------- Reference Disney/GGX BRDF ----------------
+
+float schlick_fresnel(float u)
+{
+    float m = saturate(1.0 - u);
+    float m2 = m * m;
+    return m2 * m2 * m;
+}
+
+float gtr2(float NdotH, float a)
+{
+    float a2 = a * a;
+    float t = 1.0 + (a2 - 1.0) * NdotH * NdotH;
+    return a2 / max(kPi * t * t, 1e-6);
+}
+
+float smith_g_ggx(float NdotV, float alphaG)
+{
+    float a = alphaG * alphaG;
+    float b = NdotV * NdotV;
+    return 1.0 / max(NdotV + sqrt(max(a + b - a * b, 1e-6)), 1e-6);
+}
+
+float3 eval_disney_brdf_cos(float3 baseColor, float3 L, float3 V, float3 N, float roughness, float metallic)
+{
+    float NdotL = dot(N, L);
+    float NdotV = dot(N, V);
+    if (NdotL <= 1e-4 || NdotV <= 1e-4)
+        return float3(0.0, 0.0, 0.0);
+
+    float3 H = normalize(L + V);
+    float NdotH = saturate(dot(N, H));
+    float LdotH = saturate(dot(L, H));
+
+    float3 Cspec0 = lerp(float3(0.04, 0.04, 0.04), baseColor, metallic);
+
+    float FL = schlick_fresnel(NdotL);
+    float FV = schlick_fresnel(NdotV);
+    float Fd90 = 0.5 + 2.0 * LdotH * LdotH * roughness;
+    float Fd = lerp(1.0, Fd90, FL) * lerp(1.0, Fd90, FV);
+
+    float r = clamp(roughness, 0.05, 1.0);
+    float a = r * r;
+    float Ds = gtr2(NdotH, a);
+    float FH = schlick_fresnel(LdotH);
+    float3 Fs = lerp(Cspec0, float3(1.0, 1.0, 1.0), FH);
+    float Gs = smith_g_ggx(NdotL, a) * smith_g_ggx(NdotV, a);
+
+    float3 brdf = ((1.0 / kPi) * Fd * baseColor) * (1.0 - metallic) + Gs * Fs * Ds;
+    return brdf * NdotL;
+}
+
+// ---------------- Rusinkiewicz Parameterization ----------------
+
+void rusinkiewicz_parameterize(float3 wi, float3 wo, out float3 wh, out float3 wd)
+{
+    wh = normalize(wi + wo);
+    float3 v = float3(wh.y, -wh.x, 0.0);
+    wd = wi * wh.z + cross(v, wi) + dot(v, wi) * v / max(1.0 + wh.z, 1e-4);
+}
+
+float3 spherical_to_cartesian(float theta, float phi)
+{
+    float st, ct, sp, cp;
+    sincos(theta, st, ct);
+    sincos(phi, sp, cp);
+    return float3(st * cp, st * sp, ct);
+}
+
+float3 rotate_y(float3 v, float angle)
+{
+    float s, c;
+    sincos(angle, s, c);
+    return float3(v.x * c + v.z * s, v.y, -v.x * s + v.z * c);
+}
+
+float3 rotate_z(float3 v, float angle)
+{
+    float s, c;
+    sincos(angle, s, c);
+    return float3(v.x * c - v.y * s, v.x * s + v.y * c, v.z);
+}
+
+bool sample_uniform_rusinkiewicz(inout uint rng, out float3 wi, out float3 wo)
+{
+    float theta_h = next_float(rng) * kPi * 0.5;
+    float theta_d = next_float(rng) * kPi * 0.5;
+    float phi_h = next_float(rng) * kPi * 2.0;
+    float phi_d = next_float(rng) * kPi * 2.0;
+
+    float3 d = spherical_to_cartesian(theta_d, phi_d);
+    float3 half_vec = spherical_to_cartesian(theta_h, phi_h);
+    wi = rotate_z(rotate_y(d, theta_h), phi_h);
+    wo = normalize(2.0 * dot(wi, half_vec) * half_vec - wi);
+    return min(wi.z, wo.z) > kMinCos;
+}
+
+void atomic_add_fixed(RWStructuredBuffer<int> buf, uint idx, float grad)
+{
+    if (isnan(grad) || isinf(grad)) return;
+    float clamped = clamp(grad, -1000.0, 1000.0);
+    int fixedVal = (int)round(clamped * _GradScale);
+    if (fixedVal != 0)
+        InterlockedAdd(buf[idx], fixedVal);
+}
+
+float power_log(float x)
+{
+    return kPowerLogP * (pow(max(x, 1e-6), 1.0 / kPowerLogP) - 1.0);
+}
+
+// ---------------- Kernel 0: Forward + Exact Analytic Backward Pass ----------------
+
+[numthreads(8, 8, 1)]
+void TrainBatch(uint3 tid : SV_DispatchThreadID)
+{
+    if (tid.x >= _BatchWidth || tid.y >= _BatchHeight)
+        return;
+
+    uint rng = (tid.y * 1973u + tid.x * 9277u + _Seed * 26699u) | 1u;
+    float2 uv = (float2(tid.xy) + float2(next_float(rng), next_float(rng))) / float2(_BatchWidth, _BatchHeight);
+
+    float3 wi, wo;
+    if (!sample_uniform_rusinkiewicz(rng, wi, wo))
+        return;
+
+    // Sample baked Unity PBR maps
+    float4 am = _SourceAlbedoMetallic.SampleLevel(sampler_LinearRepeat, uv, 0);
+    float4 nr = _SourceNormalRoughness.SampleLevel(sampler_LinearRepeat, uv, 0);
+    float3 normalTS = normalize(nr.rgb * 2.0 - 1.0);
+    // Note: in Rusinkiewicz convention, wi = view dir, wo = light dir (both in tangent space, +Z up)
+    float3 refVal = eval_disney_brdf_cos(am.rgb, wo, wi, normalTS, nr.a, am.a);
+    if (any(isnan(refVal)) || any(isinf(refVal)))
+        return;
+
+    float3 wh, wd;
+    rusinkiewicz_parameterize(wi, wo, wh, wd);
+
+    // Bilinear sample latent texture
+    float2 texel_uv = uv * float2((float)_LatentWidth - 1.0, (float)_LatentHeight - 1.0);
+    uint2 c0 = clamp((uint2)texel_uv, uint2(0, 0), uint2(_LatentWidth - 1, _LatentHeight - 1));
+    uint2 c1 = min(c0 + uint2(1, 1), uint2(_LatentWidth - 1, _LatentHeight - 1));
+    float2 f = saturate(texel_uv - float2(c0));
+
+    float w00 = (1.0 - f.x) * (1.0 - f.y);
+    float w10 = f.x * (1.0 - f.y);
+    float w01 = (1.0 - f.x) * f.y;
+    float w11 = f.x * f.y;
+
+    uint idx00 = (c0.y * _LatentWidth + c0.x) * kNumLatents;
+    uint idx10 = (c0.y * _LatentWidth + c1.x) * kNumLatents;
+    uint idx01 = (c1.y * _LatentWidth + c0.x) * kNumLatents;
+    uint idx11 = (c1.y * _LatentWidth + c1.x) * kNumLatents;
+
+    float x0[kInputDim];
+    [unroll]
+    for (uint i = 0; i < kNumLatents; ++i)
+    {
+        x0[i] = _LatentValues[idx00 + i] * w00
+              + _LatentValues[idx10 + i] * w10
+              + _LatentValues[idx01 + i] * w01
+              + _LatentValues[idx11 + i] * w11;
+    }
+    x0[8]  = wh.x; x0[9]  = wh.y; x0[10] = wh.z;
+    x0[11] = wd.x; x0[12] = wd.y; x0[13] = wd.z;
+
+    // --- Forward Layer 0 (14 -> 32) ---
+    float z0[kHiddenDim];
+    float h0[kHiddenDim];
+    for (uint r0 = 0; r0 < kHiddenDim; ++r0)
+    {
+        float s = _Weights[kB0Offset + r0];
+        uint rowOff = kW0Offset + r0 * kInputDim;
+        [unroll]
+        for (uint c = 0; c < kInputDim; ++c)
+            s += _Weights[rowOff + c] * x0[c];
+        z0[r0] = s;
+        h0[r0] = s > 0.0 ? s : s * kLeakySlope;
+    }
+
+    // --- Forward Layer 1 (32 -> 32) ---
+    float z1[kHiddenDim];
+    float h1[kHiddenDim];
+    for (uint r1 = 0; r1 < kHiddenDim; ++r1)
+    {
+        float s = _Weights[kB1Offset + r1];
+        uint rowOff = kW1Offset + r1 * kHiddenDim;
+        for (uint c = 0; c < kHiddenDim; ++c)
+            s += _Weights[rowOff + c] * h0[c];
+        z1[r1] = s;
+        h1[r1] = s > 0.0 ? s : s * kLeakySlope;
+    }
+
+    // --- Forward Layer 2 (32 -> 3) + exp ---
+    float z2[kOutputDim];
+    float pred[kOutputDim];
+    [unroll]
+    for (uint r2 = 0; r2 < kOutputDim; ++r2)
+    {
+        float s = _Weights[kB2Offset + r2];
+        uint rowOff = kW2Offset + r2 * kHiddenDim;
+        for (uint c = 0; c < kHiddenDim; ++c)
+            s += _Weights[rowOff + c] * h1[c];
+        float sc = clamp(s, -10.0, 5.0);
+        z2[r2] = sc;
+        pred[r2] = exp(sc);
+    }
+
+    // --- Loss & dL/dz2 (L1 Power-Log) ---
+    float invBatch = 1.0 / (float)(_BatchWidth * _BatchHeight);
+    float totalLoss = 0.0;
+    float dz2[kOutputDim];
+    [unroll]
+    for (uint k = 0; k < kOutputDim; ++k)
+    {
+        float rVal = max(refVal[k], 0.0);
+        float pVal = max(pred[k], 1e-6);
+        float diff = power_log(pVal) - power_log(rVal);
+        totalLoss += abs(diff) / 3.0;
+
+        // d(power_log(p))/dp = p^(1/3 - 1) = p^(-2/3), dp/dz2 = p
+        // => d(power_log(p))/dz2 = p^(1/3)
+        float sgn = diff > 0.0 ? 1.0 : (diff < 0.0 ? -1.0 : 0.0);
+        float dLoss_dz2 = (sgn / 3.0) * pow(pVal, 1.0 / kPowerLogP);
+        dz2[k] = dLoss_dz2 * invBatch;
+    }
+
+    if (!isnan(totalLoss) && !isinf(totalLoss))
+    {
+        InterlockedAdd(_LossStats[0], (uint)clamp(totalLoss * 65536.0, 0.0, 10000000.0));
+        InterlockedAdd(_LossStats[1], 1u);
+    }
+
+    // --- Backward Layer 2 ---
+    float dh1[kHiddenDim];
+    for (uint c2 = 0; c2 < kHiddenDim; ++c2) dh1[c2] = 0.0;
+
+    [unroll]
+    for (uint r2b = 0; r2b < kOutputDim; ++r2b)
+    {
+        float g = dz2[r2b];
+        atomic_add_fixed(_WeightGradsFixed, kB2Offset + r2b, g);
+        uint rowOff = kW2Offset + r2b * kHiddenDim;
+        for (uint c = 0; c < kHiddenDim; ++c)
+        {
+            atomic_add_fixed(_WeightGradsFixed, rowOff + c, g * h1[c]);
+            dh1[c] += g * _Weights[rowOff + c];
+        }
+    }
+
+    // --- Backward Layer 1 ---
+    float dh0[kHiddenDim];
+    for (uint c1 = 0; c1 < kHiddenDim; ++c1) dh0[c1] = 0.0;
+
+    for (uint r1b = 0; r1b < kHiddenDim; ++r1b)
+    {
+        float dz1 = dh1[r1b] * (z1[r1b] > 0.0 ? 1.0 : kLeakySlope);
+        atomic_add_fixed(_WeightGradsFixed, kB1Offset + r1b, dz1);
+        uint rowOff = kW1Offset + r1b * kHiddenDim;
+        for (uint c = 0; c < kHiddenDim; ++c)
+        {
+            atomic_add_fixed(_WeightGradsFixed, rowOff + c, dz1 * h0[c]);
+            dh0[c] += dz1 * _Weights[rowOff + c];
+        }
+    }
+
+    // --- Backward Layer 0 ---
+    float dx0[kNumLatents];
+    [unroll]
+    for (uint l = 0; l < kNumLatents; ++l) dx0[l] = 0.0;
+
+    for (uint r0b = 0; r0b < kHiddenDim; ++r0b)
+    {
+        float dz0 = dh0[r0b] * (z0[r0b] > 0.0 ? 1.0 : kLeakySlope);
+        atomic_add_fixed(_WeightGradsFixed, kB0Offset + r0b, dz0);
+        uint rowOff = kW0Offset + r0b * kInputDim;
+        [unroll]
+        for (uint c = 0; c < kInputDim; ++c)
+        {
+            atomic_add_fixed(_WeightGradsFixed, rowOff + c, dz0 * x0[c]);
+            if (c < kNumLatents)
+                dx0[c] += dz0 * _Weights[rowOff + c];
+        }
+    }
+
+    // --- Backward Bilinear Latent Texture ---
+    [unroll]
+    for (uint ch = 0; ch < kNumLatents; ++ch)
+    {
+        float gl = dx0[ch];
+        atomic_add_fixed(_LatentGradsFixed, idx00 + ch, gl * w00);
+        atomic_add_fixed(_LatentGradsFixed, idx10 + ch, gl * w10);
+        atomic_add_fixed(_LatentGradsFixed, idx01 + ch, gl * w01);
+        atomic_add_fixed(_LatentGradsFixed, idx11 + ch, gl * w11);
+    }
+}
+
+// ---------------- Adam Optimizer Helper ----------------
+
+float adam_update(float primal, float grad, inout float m, inout float v, float lr, uint iter)
+{
+    const float beta1 = 0.9;
+    const float beta2 = 0.999;
+    const float eps = 1e-8;
+
+    float g = (isnan(grad) || isinf(grad)) ? 0.0 : grad;
+    m = lerp(g, m, beta1);
+    v = lerp(g * g, v, beta2);
+
+    float mHat = m / max(1.0 - pow(beta1, (float)iter), 1e-6);
+    float vHat = v / max(1.0 - pow(beta2, (float)iter), 1e-6);
+    float nextP = primal - lr * mHat / (sqrt(max(vHat, 0.0)) + eps);
+    return (isnan(nextP) || isinf(nextP)) ? primal : nextP;
+}
+
+// ---------------- Kernel 1: Optimize MLP Weights ----------------
+
+[numthreads(64, 1, 1)]
+void OptimizeWeights(uint3 tid : SV_DispatchThreadID)
+{
+    uint idx = tid.x;
+    if (idx >= kTotalWeights)
+        return;
+
+    float grad = (float)_WeightGradsFixed[idx] / _GradScale;
+    _WeightGradsFixed[idx] = 0;
+
+    float m = _WeightM[idx];
+    float v = _WeightV[idx];
+    float p = _Weights[idx];
+    p = adam_update(p, grad, m, v, _LearningRate, max(_Iteration, 1u));
+
+    _Weights[idx] = p;
+    _WeightM[idx] = m;
+    _WeightV[idx] = v;
+}
+
+// ---------------- Kernel 2: Optimize Latent Texture ----------------
+
+[numthreads(64, 1, 1)]
+void OptimizeLatents(uint3 tid : SV_DispatchThreadID)
+{
+    uint idx = tid.x;
+    uint total = _LatentWidth * _LatentHeight * kNumLatents;
+    if (idx >= total)
+        return;
+
+    float grad = (float)_LatentGradsFixed[idx] / _GradScale;
+    _LatentGradsFixed[idx] = 0;
+
+    // Only update texels that received gradient or have momentum
+    float m = _LatentM[idx];
+    float v = _LatentV[idx];
+    float p = _LatentValues[idx];
+    // Scale latent LR slightly higher because each texel is sampled sparsely
+    float latentLr = _LearningRate * 4.0;
+    p = adam_update(p, grad, m, v, latentLr, max(_Iteration, 1u));
+
+    _LatentValues[idx] = clamp(p, -8.0, 8.0);
+    _LatentM[idx] = m;
+    _LatentV[idx] = v;
+}
+
+// ---------------- Kernel 3: Clear Loss Stats ----------------
+
+[numthreads(1, 1, 1)]
+void ClearLossStats(uint3 tid : SV_DispatchThreadID)
+{
+    _LossStats[0] = 0u;
+    _LossStats[1] = 0u;
+}
+
+// ---------------- Kernel 4: Pack Latent Buffer into 2x RGBAHalf Textures ----------------
+
+[numthreads(8, 8, 1)]
+void PackLatentTextures(uint3 tid : SV_DispatchThreadID)
+{
+    if (tid.x >= _LatentWidth || tid.y >= _LatentHeight)
+        return;
+
+    uint baseIdx = (tid.y * _LatentWidth + tid.x) * kNumLatents;
+    _OutLatentTex0[tid.xy] = float4(
+        _LatentValues[baseIdx + 0],
+        _LatentValues[baseIdx + 1],
+        _LatentValues[baseIdx + 2],
+        _LatentValues[baseIdx + 3]
+    );
+    _OutLatentTex1[tid.xy] = float4(
+        _LatentValues[baseIdx + 4],
+        _LatentValues[baseIdx + 5],
+        _LatentValues[baseIdx + 6],
+        _LatentValues[baseIdx + 7]
+    );
+}
