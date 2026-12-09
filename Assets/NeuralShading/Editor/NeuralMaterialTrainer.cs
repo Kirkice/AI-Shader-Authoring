@@ -11,6 +11,9 @@ namespace NeuralShading.Editor
     /// </summary>
     public static class NeuralMaterialTrainer
     {
+        private const int MaxBakeResolution = 2048;
+        private const int MaxLatentResolution = 1024;
+
         public struct TrainingConfig
         {
             public int bakeResolution;
@@ -23,12 +26,13 @@ namespace NeuralShading.Editor
 
             public static TrainingConfig Default => new TrainingConfig
             {
-                bakeResolution = 256,
-                latentResolution = 64,
+                // Zero means infer each setting independently for this material.
+                bakeResolution = 0,
+                latentResolution = 0,
                 batchSize = 64,
-                iterations = 1500,
-                learningRateMax = 8e-3f,
-                learningRateMin = 5e-4f,
+                iterations = 0,
+                learningRateMax = 1e-2f,
+                learningRateMin = 3e-4f,
                 randomSeed = 42
             };
         }
@@ -44,11 +48,41 @@ namespace NeuralShading.Editor
             public double elapsedSeconds;
         }
 
+        public static TrainingConfig ResolveConfig(Material sourceMat, TrainingConfig config)
+        {
+            int importedSize = 0;
+            if (sourceMat != null)
+            {
+                foreach (string prop in new[] { "_BaseMap", "_MainTex", "_BumpMap", "_MetallicGlossMap" })
+                {
+                    if (!sourceMat.HasProperty(prop) || sourceMat.GetTexture(prop) is not Texture tex)
+                        continue;
+                    importedSize = Mathf.Max(importedSize, Mathf.Max(tex.width, tex.height));
+                }
+            }
+
+            int maxBake = Mathf.Min(MaxBakeResolution, SystemInfo.maxTextureSize);
+            int maxLatent = Mathf.Min(MaxLatentResolution, SystemInfo.maxTextureSize);
+            if (config.bakeResolution == 0)
+                config.bakeResolution = Mathf.NextPowerOfTwo(Mathf.Clamp(importedSize, 256, maxBake));
+            config.bakeResolution = Mathf.Clamp(config.bakeResolution, 64, maxBake);
+
+            if (config.latentResolution == 0)
+                config.latentResolution = Mathf.Min(config.bakeResolution, Mathf.Max(256, config.bakeResolution / 2));
+            config.latentResolution = Mathf.Clamp(config.latentResolution, 64, maxLatent);
+
+            if (config.iterations == 0)
+                config.iterations = config.latentResolution >= 1024 ? 12000 : config.latentResolution >= 512 ? 8000 : 4000;
+            config.iterations = Mathf.Clamp(config.iterations, 1, 32000);
+            return config;
+        }
+
         public static TrainingResult TrainFromMaterial(Material sourceMat, string outputDir, TrainingConfig config, Action<float, string> onProgress = null)
         {
             if (sourceMat == null)
                 throw new ArgumentNullException(nameof(sourceMat));
 
+            config = ResolveConfig(sourceMat, config);
             var startTime = EditorApplication.timeSinceStartup;
 
             ComputeShader cs = AssetDatabase.LoadAssetAtPath<ComputeShader>("Assets/NeuralShading/Shaders/NeuralMaterialTraining.compute");
@@ -62,7 +96,7 @@ namespace NeuralShading.Editor
             // 1. Bake Source Material into 2 linear textures:
             //    albedoMetallic (RGB = linear albedo, A = metallic)
             //    normalRoughness (RGB = tangent normal 0..1, A = roughness)
-            onProgress?.Invoke(0.05f, "Baking source material PBR maps...");
+            onProgress?.Invoke(0.05f, $"Baking {config.bakeResolution}×{config.bakeResolution} source PBR maps...");
             BakeSourcePBRMaps(sourceMat, config.bakeResolution, out Texture2D albedoMetallicTex, out Texture2D normalRoughnessTex);
 
             int latW = config.latentResolution;
@@ -79,6 +113,7 @@ namespace NeuralShading.Editor
             var weightGradBuf = new ComputeBuffer(totalWeights, sizeof(int));
             var weightMBuf = new ComputeBuffer(totalWeights, sizeof(float));
             var weightVBuf = new ComputeBuffer(totalWeights, sizeof(float));
+            var latentStepBuf = new ComputeBuffer(latW * latH, sizeof(uint));
 
             var lossStatsBuf = new ComputeBuffer(2, sizeof(uint));
 
@@ -89,11 +124,9 @@ namespace NeuralShading.Editor
 
             try
             {
-                // 2. Initialize weights (He/Xavier) & small random latents
+                // 2. Initialize weights (He/Xavier) & physics-guided initial latents from baked PBR maps
                 var rng = new System.Random(config.randomSeed);
-                float[] initLatents = new float[totalLatents];
-                for (int i = 0; i < totalLatents; i++)
-                    initLatents[i] = (float)(rng.NextDouble() * 0.2 - 0.1);
+                float[] initLatents = InitializeLatentsFromPBR(albedoMetallicTex, normalRoughnessTex, latW, latH);
                 latentBuf.SetData(initLatents);
 
                 float[] initWeights = InitializeWeights(rng);
@@ -110,6 +143,9 @@ namespace NeuralShading.Editor
                 weightGradBuf.SetData(zeroIntW);
                 weightMBuf.SetData(zeroFloatW);
                 weightVBuf.SetData(zeroFloatW);
+
+                uint[] zeroSteps = new uint[latW * latH];
+                latentStepBuf.SetData(zeroSteps);
 
                 int kTrain = cs.FindKernel("TrainBatch");
                 int kOptW = cs.FindKernel("OptimizeWeights");
@@ -135,6 +171,7 @@ namespace NeuralShading.Editor
                 cs.SetBuffer(kOptL, "_LatentGradsFixed", latentGradBuf);
                 cs.SetBuffer(kOptL, "_LatentM", latentMBuf);
                 cs.SetBuffer(kOptL, "_LatentV", latentVBuf);
+                cs.SetBuffer(kOptL, "_LatentSteps", latentStepBuf);
 
                 cs.SetBuffer(kClear, "_LossStats", lossStatsBuf);
 
@@ -151,12 +188,14 @@ namespace NeuralShading.Editor
                 int batchGroupsX = Mathf.CeilToInt(config.batchSize / 8.0f);
                 int batchGroupsY = Mathf.CeilToInt(config.batchSize / 8.0f);
                 int weightGroups = Mathf.CeilToInt(totalWeights / 64.0f);
-                int latentGroups = Mathf.CeilToInt(totalLatents / 64.0f);
+                int latentGroupsX = Mathf.CeilToInt(latW / 8.0f);
+                int latentGroupsY = Mathf.CeilToInt(latH / 8.0f);
 
                 float initialLoss = 0f;
                 float lastLoss = 0f;
+                float emaLoss = 0f;
                 uint[] statsReadback = new uint[2];
-                int reportStep = Mathf.Max(config.iterations / 15, 1);
+                int reportStep = Mathf.Max(config.iterations / 10, 1);
 
                 // 3. GPU Training Loop
                 for (int iter = 1; iter <= config.iterations; iter++)
@@ -176,15 +215,23 @@ namespace NeuralShading.Editor
 
                     cs.Dispatch(kTrain, batchGroupsX, batchGroupsY, 1);
                     cs.Dispatch(kOptW, weightGroups, 1, 1);
-                    cs.Dispatch(kOptL, latentGroups, 1, 1);
+                    cs.Dispatch(kOptL, latentGroupsX, latentGroupsY, 1);
 
                     if (measureLoss)
                     {
                         lossStatsBuf.GetData(statsReadback);
                         float loss = statsReadback[1] > 0 ? (statsReadback[0] / 65536.0f) / statsReadback[1] : 0f;
-                        if (iter == 1) initialLoss = loss;
-                        lastLoss = loss;
-                        onProgress?.Invoke(0.1f + 0.8f * ((float)iter / config.iterations), $"Iter {iter}/{config.iterations} | Loss: {loss:F5} | LR: {lr:E2}");
+                        if (iter == 1)
+                        {
+                            initialLoss = loss;
+                            emaLoss = loss;
+                        }
+                        else
+                        {
+                            emaLoss = Mathf.Lerp(emaLoss, loss, 0.25f);
+                        }
+                        lastLoss = emaLoss;
+                        onProgress?.Invoke(0.1f + 0.8f * ((float)iter / config.iterations), $"Iter {iter}/{config.iterations} | Loss: {emaLoss:F5} | LR: {lr:E2}");
                     }
                 }
 
@@ -200,7 +247,8 @@ namespace NeuralShading.Editor
 
                 // 5. Save ScriptableObject + Sub-Asset Textures + Neural Material
                 EnsureDirectoryExists(outputDir);
-                string safeName = MakeSafeFileName(sourceMat.name);
+                // Keep different resolutions (including existing pre-upgrade assets) available for A/B.
+                string safeName = $"{MakeSafeFileName(sourceMat.name)}_B{config.bakeResolution}_L{config.latentResolution}";
                 string assetPath = Path.Combine(outputDir, $"{safeName}_NeuralAsset.asset").Replace("\\", "/");
                 string matPath = Path.Combine(outputDir, $"{safeName}_Neural.mat").Replace("\\", "/");
 
@@ -241,7 +289,7 @@ namespace NeuralShading.Editor
                 AssetDatabase.Refresh();
 
                 double elapsed = EditorApplication.timeSinceStartup - startTime;
-                Debug.Log($"[NeuralShading] Trained neural material for '{sourceMat.name}' in {elapsed:F2}s | Iter={config.iterations} | Loss: {initialLoss:F5} -> {lastLoss:F5} | Output: {matPath}");
+                Debug.Log($"[NeuralShading] Trained neural material for '{sourceMat.name}' in {elapsed:F2}s | Bake={config.bakeResolution} | Latent={config.latentResolution} | Iter={config.iterations} | Loss: {initialLoss:F5} -> {lastLoss:F5} | Output: {matPath}");
 
                 return new TrainingResult
                 {
@@ -264,6 +312,7 @@ namespace NeuralShading.Editor
                 weightGradBuf.Dispose();
                 weightMBuf.Dispose();
                 weightVBuf.Dispose();
+                latentStepBuf.Dispose();
                 lossStatsBuf.Dispose();
                 outLat0RT.Release();
                 outLat1RT.Release();
@@ -272,6 +321,36 @@ namespace NeuralShading.Editor
                 UnityEngine.Object.DestroyImmediate(albedoMetallicTex);
                 UnityEngine.Object.DestroyImmediate(normalRoughnessTex);
             }
+        }
+
+            private static float[] InitializeLatentsFromPBR(Texture2D amTex, Texture2D nrTex, int latW, int latH)
+        {
+            float[] latents = new float[latW * latH * NeuralMaterialAsset.NumLatents];
+            for (int y = 0; y < latH; y++)
+            {
+                float v = (y + 0.5f) / latH;
+                for (int x = 0; x < latW; x++)
+                {
+                    float u = (x + 0.5f) / latW;
+                    Color am = amTex.GetPixelBilinear(u, v);
+                    Color nr = nrTex.GetPixelBilinear(u, v);
+
+                    int b = (y * latW + x) * NeuralMaterialAsset.NumLatents;
+                    // Channels 0..2: zero-centered linear albedo
+                    latents[b + 0] = (am.r - 0.5f) * 2.0f;
+                    latents[b + 1] = (am.g - 0.5f) * 2.0f;
+                    latents[b + 2] = (am.b - 0.5f) * 2.0f;
+                    // Channel 3: metallic
+                    latents[b + 3] = (am.a - 0.5f) * 2.0f;
+                    // Channels 4..6: tangent-space normal (-1..1)
+                    latents[b + 4] = nr.r * 2.0f - 1.0f;
+                    latents[b + 5] = nr.g * 2.0f - 1.0f;
+                    latents[b + 6] = (nr.b * 2.0f - 1.0f) - 1.0f; // deviation from (0,0,1)
+                    // Channel 7: roughness
+                    latents[b + 7] = (nr.a - 0.5f) * 2.0f;
+                }
+            }
+            return latents;
         }
 
         private static float[] InitializeWeights(System.Random rng)
@@ -316,6 +395,8 @@ namespace NeuralShading.Editor
             float smoothness = mat.HasProperty("_Smoothness") ? mat.GetFloat("_Smoothness")
                              : mat.HasProperty("_Glossiness") ? mat.GetFloat("_Glossiness")
                              : 0.5f;
+            float smoothnessChannel = mat.HasProperty("_SmoothnessTextureChannel") ? mat.GetFloat("_SmoothnessTextureChannel") : 0f;
+            bool smoothnessFromAlbedoAlpha = smoothnessChannel > 0.5f || mat.IsKeywordEnabled("_SMOOTHNESS_TEXTURE_ALBEDO_CHANNEL_A");
 
             Texture metallicMap = mat.HasProperty("_MetallicGlossMap") ? mat.GetTexture("_MetallicGlossMap") : null;
             Texture bumpMap = mat.HasProperty("_BumpMap") ? mat.GetTexture("_BumpMap") : null;
@@ -326,7 +407,7 @@ namespace NeuralShading.Editor
 
             Color[] basePixels = ReadTexturePixels(baseMap, resolution, true);
             Color[] metalPixels = ReadTexturePixels(metallicMap, resolution, false);
-            Color[] bumpPixels = ReadTexturePixels(bumpMap, resolution, false);
+            Color[] bumpPixels = ReadNormalTexturePixels(bumpMap, resolution, bumpScale);
 
             albedoMetallicTex = new Texture2D(resolution, resolution, TextureFormat.RGBAHalf, false, true);
             normalRoughnessTex = new Texture2D(resolution, resolution, TextureFormat.RGBAHalf, false, true);
@@ -350,7 +431,7 @@ namespace NeuralShading.Editor
                     Color albedo = baseColor;
                     if (basePixels != null)
                     {
-                        Color texC = basePixels[sIdx].linear;
+                        Color texC = basePixels[sIdx];
                         albedo.r *= texC.r;
                         albedo.g *= texC.g;
                         albedo.b *= texC.b;
@@ -361,7 +442,12 @@ namespace NeuralShading.Editor
                     if (metalPixels != null)
                     {
                         m = metalPixels[sIdx].r;
-                        sm = metalPixels[sIdx].a * smoothness;
+                        if (!smoothnessFromAlbedoAlpha)
+                            sm = metalPixels[sIdx].a * smoothness;
+                    }
+                    if (smoothnessFromAlbedoAlpha && basePixels != null)
+                    {
+                        sm = basePixels[sIdx].a * smoothness;
                     }
                     float roughness = Mathf.Clamp(1.0f - sm, 0.05f, 1.0f);
 
@@ -369,11 +455,7 @@ namespace NeuralShading.Editor
                     if (bumpPixels != null)
                     {
                         Color bc = bumpPixels[sIdx];
-                        // Handle both standard RGB normal maps and DXT5nm unpacked normals
-                        float nx = (bc.r * 2f - 1f) * bumpScale;
-                        float ny = (bc.g * 2f - 1f) * bumpScale;
-                        float nz = Mathf.Sqrt(Mathf.Max(1f - nx * nx - ny * ny, 1e-4f));
-                        normalTS = new Vector3(nx, ny, nz).normalized;
+                        normalTS = new Vector3(bc.r * 2f - 1f, bc.g * 2f - 1f, bc.b * 2f - 1f).normalized;
                     }
 
                     amOut[idx] = new Color(albedo.r, albedo.g, albedo.b, m);
@@ -384,21 +466,50 @@ namespace NeuralShading.Editor
             albedoMetallicTex.SetPixels(amOut);
             albedoMetallicTex.Apply(false, false);
 
+            albedoMetallicTex.wrapMode = TextureWrapMode.Repeat;
+            normalRoughnessTex.wrapMode = TextureWrapMode.Repeat;
             normalRoughnessTex.SetPixels(nrOut);
             normalRoughnessTex.Apply(false, false);
+        }
+
+        private static Color[] ReadNormalTexturePixels(Texture tex, int resolution, float bumpScale)
+        {
+            if (tex == null) return null;
+
+            Shader unpackShader = Shader.Find("Hidden/NeuralShading/BakeNormal");
+            if (unpackShader == null)
+                return ReadTexturePixels(tex, resolution, false);
+
+            Material mat = new Material(unpackShader);
+            mat.SetFloat("_BumpScale", bumpScale);
+
+            RenderTexture rt = RenderTexture.GetTemporary(resolution, resolution, 0, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
+            RenderTexture prev = RenderTexture.active;
+            Graphics.Blit(tex, rt, mat);
+            RenderTexture.active = rt;
+
+            Texture2D tmp = new Texture2D(resolution, resolution, TextureFormat.RGBAHalf, false, true);
+            tmp.ReadPixels(new Rect(0, 0, resolution, resolution), 0, 0);
+            tmp.Apply();
+
+            Color[] pixels = tmp.GetPixels();
+            RenderTexture.active = prev;
+            RenderTexture.ReleaseTemporary(rt);
+            UnityEngine.Object.DestroyImmediate(tmp);
+            UnityEngine.Object.DestroyImmediate(mat);
+            return pixels;
         }
 
         private static Color[] ReadTexturePixels(Texture tex, int resolution, bool isSRGB)
         {
             if (tex == null) return null;
 
-            RenderTextureReadWrite rw = isSRGB ? RenderTextureReadWrite.sRGB : RenderTextureReadWrite.Linear;
-            RenderTexture rt = RenderTexture.GetTemporary(resolution, resolution, 0, RenderTextureFormat.ARGB32, rw);
+            RenderTexture rt = RenderTexture.GetTemporary(resolution, resolution, 0, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
             RenderTexture prev = RenderTexture.active;
             Graphics.Blit(tex, rt);
             RenderTexture.active = rt;
 
-            Texture2D tmp = new Texture2D(resolution, resolution, TextureFormat.RGBA32, false, !isSRGB);
+            Texture2D tmp = new Texture2D(resolution, resolution, TextureFormat.RGBAHalf, false, true);
             tmp.ReadPixels(new Rect(0, 0, resolution, resolution), 0, 0);
             tmp.Apply();
 
